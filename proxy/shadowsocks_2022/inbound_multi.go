@@ -307,21 +307,34 @@ func (i *MultiUserInbound) processTCP(ctx context.Context, conn net.Conn, dispat
 		return err
 	}
 
-	// Authenticate and register the original TCP transport under the same
-	// user-removal fence. A plain usersByHash.Load could authorize a removed
-	// account immediately before deletion and leave its stream alive.
-	binding, ok := i.liB05BindTCPUser(decryptedHash, conn)
-	if !ok {
+	// A8 lean: authenticate against the live EIH map, but do NOT allocate
+	// a per-connection original Writer revoke binding or register sockets
+	// in the account registry. Existing TCP sessions can finish after user
+	// removal (the operator explicitly accepts this tradeoff); NEW routes
+	// are still denied by the XrayR-Li dispatcher revocation tag.
+	var binding *liB05TCPBinding
+	var user *protocol.MemoryUser
+	var ok bool
+	if liB05LeanSampledMode() {
+		i.RLock()
+		user,ok = i.usersByHash.Load(decryptedHash)
+		i.RUnlock()
+	} else {
+		binding,ok = i.liB05BindTCPUser(decryptedHash,conn)
+		if ok {user=binding.user}
+	}
+	if !ok || user==nil {
 		ResetTCPConn(conn)
 		return ErrInvalidRequest
 	}
-	defer func() {
-		// Close before untracking: RemoveUser must never observe a
-		// deregistered, still-writable old account socket.
-		_ = conn.Close()
-		i.liB05UnbindTCPUser(binding)
-	}()
-	user := binding.user
+	if binding!=nil {
+		defer func() {
+			// Full strict-capable mode alone tracks and drains the original
+			// encrypted TCP transport under its account binding.
+			_ = conn.Close()
+			i.liB05UnbindTCPUser(binding)
+		}()
+	}
 	userPSK := user.Account.(*MemoryAccount).Key
 
 	reader, reqHeader, err := InitServerStream(conn, i.method, userPSK, saltSlice, salt, fixedChunk, i.saltFilter)
@@ -403,8 +416,23 @@ func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection,
 			sessionItem.Lock()
 			cached := sessionItem.User
 			revoked := sessionItem.revoked.Load()
+			cachedHash := sessionItem.liB05AuthenticatedHash
 			sessionItem.Unlock()
-			currentUser, userPSK, active := i.liB05LiveUDPUser(decryptedHash, cached)
+			var currentUser *protocol.MemoryUser
+			var userPSK []byte
+			active := false
+			// Lean A8: a validated cached session cannot borrow a second
+			// credential. EIH is decrypted on EVERY datagram and must match
+			// the first authenticated EIH. The enclosing inbound.RLock
+			// excludes RemoveUser; the revoked bit remains authoritative.
+			// Avoid a second shared-map lookup on all subsequent packets.
+			if liB05LeanSampledMode() && cached!=nil && !revoked && cachedHash==decryptedHash {
+				if account,ok:=cached.Account.(*MemoryAccount);ok && len(account.Key)==i.method.KeySaltLength {
+					currentUser,userPSK,active=cached,account.Key,true
+				}
+			} else if !revoked {
+				currentUser,userPSK,active=i.liB05LiveUDPUser(decryptedHash,cached)
+			}
 			if revoked || !active {
 				i.RUnlock()
 				b.Release()
@@ -427,6 +455,7 @@ func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection,
 			if sessionItem.User == nil {
 				sessionItem.User = currentUser
 				sessionItem.UserPSK = userPSK
+				sessionItem.liB05AuthenticatedHash = decryptedHash
 			}
 			sessionItem.Unlock()
 			i.RUnlock()
