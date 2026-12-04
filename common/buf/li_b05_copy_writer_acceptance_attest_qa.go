@@ -1,4 +1,4 @@
-//go:build b05writerqa
+//go:build b05writerqa && !licloud_lean
 
 package buf
 

@@ -92,6 +92,9 @@ type ServerUDPSession struct {
 	Window           *SlidingWindow
 	User             *protocol.MemoryUser
 	UserPSK          []byte
+	// Cached authenticated EIH hash for lean mode. Stored under session.Lock;
+	// revoked sessions are still fenced by inbound RLock + session.revoked.
+	liB05AuthenticatedHash [AESBlockSize]byte
 	LastActive       atomic.Int64 // Unix timestamp in seconds
 
 	clientBodyCipher cipher.AEAD

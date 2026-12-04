@@ -1,3 +1,5 @@
+//go:build !licloud_lean
+
 package buf
 
 import (
